@@ -33,6 +33,9 @@ The paths an assembly links, and what reads each:
                          a PEFT LoRA adapter the engine applies to the
                          target as it runs (ModelDescriptor.mm,
                          LoraAdapter.cpp)
+  lora/adapter.gguf      a llama.cpp/Splash GGUF LoRA adapter the engine
+                         applies to the target as it runs (ModelDescriptor.mm,
+                         LoraAdapter.cpp)
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ from pathlib import Path
 from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
+GGUF_LORA = "lora/adapter.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")

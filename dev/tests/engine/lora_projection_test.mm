@@ -18,15 +18,18 @@
 // Every run leaves the guard bands past its buffers as they were.
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "MoeFixture.hpp"
 #include "TestBuffers.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
+#include "TestGguf.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/LoraAdapter.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Lora.hpp"
+#include "ops/MoE.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -707,6 +710,433 @@ void adapter(MetalBackend &backend) {
           "without its projection is refused by name");
 }
 
+// Writes a GGUF adapter file with F16 tensors from row-major fp32 matrices.
+struct GgufModule final {
+  std::string name; // e.g. "blk.0.attn_qkv_gate"
+  uint32_t outputSize, inputSize, rank;
+  std::vector<float> a, b; // [rank][inputSize], [outputSize][rank]
+};
+
+GgufModule makeGgufModule(std::string name, uint32_t outputSize, uint32_t inputSize, uint32_t rank) {
+  std::uniform_real_distribution<float> unit(-1.f, 1.f);
+  GgufModule m{std::move(name), outputSize, inputSize, rank,
+               std::vector<float>(uint64_t{rank} * inputSize),
+               std::vector<float>(uint64_t{outputSize} * rank)};
+  for (float &v : m.a) v = float(static_cast<_Float16>(unit(rng) * 0.05f));
+  for (float &v : m.b) v = float(static_cast<_Float16>(unit(rng) * 1.5f));
+  return m;
+}
+
+std::vector<uint8_t> ggufAdapterBytes(const std::vector<GgufModule> &modules, float alpha = 32.0f,
+                                      std::string_view arch = "qwen4exp") {
+  namespace tg = test::gguf;
+  std::vector<tg::Key> keys{
+      tg::stringKey("general.architecture", arch),
+      tg::stringKey("general.type", "adapter"),
+      tg::stringKey("adapter.type", "lora"),
+      tg::float32Key("adapter.lora.alpha", alpha),
+  };
+  std::vector<tg::Tensor> ts;
+  for (const GgufModule &m : modules) {
+    ts.push_back({m.name + ".weight.lora_a", {m.inputSize, m.rank}, 1 /* F16 */, floats(m.a, "F16")});
+    ts.push_back({m.name + ".weight.lora_b", {m.rank, m.outputSize}, 1 /* F16 */, floats(m.b, "F16")});
+  }
+  return tg::file(keys, ts);
+}
+
+void ggufAdapterAndGdn(MetalBackend &backend, const Linear &linear) {
+  // Synthetic Qwen4-like GDN + MoE layer 0 and full-attention layer 1:
+  // GDN: keyHeads=2, valueHeads=4, headDim=32 -> keyRows=128, valueRows=128,
+  // convDim=256, zRows=128, abRows=16 (BF16 float segment!).
+  // Shared expert: hidden=256, expertWidth=128 (slices=1 and slices=2).
+  constexpr uint32_t hidden = 256, keyHeads = 2, valueHeads = 4, headDim = 32;
+  constexpr uint32_t valueRows = valueHeads * headDim;   // 128
+  constexpr uint32_t keyRows = 2 * keyHeads * headDim;   // 128
+  constexpr uint32_t convDim = keyRows + valueRows;      // 256
+  constexpr uint32_t abRows = 16;                        // trailing BF16 float segment
+  constexpr uint32_t expertWidth = 256;
+  constexpr float alpha = 32.0f;
+
+  // Test 1: GGUF adapter attachment with mixed ranks (32 for attn_qkv_gate -> scale 1.0,
+  // 16 for ssm_out / attn_* / ffn_*_shexp -> scale 2.0), tiled->grouped V/Z row permutation,
+  // and ssm_out head order (both Tiled target and Grouped target).
+  const GgufModule qkvGate = makeGgufModule("blk.0.attn_qkv_gate", convDim + valueRows, hidden, 32);
+  const GgufModule ssmOut = makeGgufModule("blk.0.ssm_out", hidden, valueRows, 16);
+  const GgufModule shGate = makeGgufModule("blk.0.ffn_gate_shexp", expertWidth, hidden, 16);
+  const GgufModule shUp = makeGgufModule("blk.0.ffn_up_shexp", expertWidth, hidden, 16);
+  const GgufModule shDown = makeGgufModule("blk.0.ffn_down_shexp", hidden, expertWidth, 16);
+  const GgufModule attnQ = makeGgufModule("blk.1.attn_q", 128, hidden, 16);
+  const GgufModule attnK = makeGgufModule("blk.1.attn_k", 64, hidden, 16);
+  const GgufModule attnV = makeGgufModule("blk.1.attn_v", 64, hidden, 16);
+  const GgufModule attnO = makeGgufModule("blk.1.attn_output", hidden, 128, 16);
+  const std::vector<GgufModule> allMods{qkvGate, ssmOut, shGate, shUp, shDown, attnQ, attnK, attnV, attnO};
+
+  const test::TemporaryDirectory dir("splash-gguf-lora-attach");
+  test::writeFile(dir.path() / "adapter.gguf", ggufAdapterBytes(allMods, alpha));
+  const model::LoraAdapterLayout layout{32, alpha / 32.0f, model::LoraSource::Gguf, alpha};
+
+  const auto makeGdnInput = [&]() {
+    std::vector<float> abVals = bf16Values(uint64_t{abRows} * hidden, 0.5f);
+    QuantizedSegment ab = QuantizedSegment::rows(GGUF_FMT_BF16, abRows, hidden, bf16Buffer(backend, abVals));
+    // Pad total outputSize to a multiple of 64 (256 + 128 + 16 = 400 -> 448), matching Qwen4 packedGdnWidth.
+    BlockWeights bw;
+    QuantizedSegment s0 = tensor(backend, Q80, convDim, hidden);
+    s0.columnOffset = 0;
+    QuantizedSegment s1 = tensor(backend, Q80, valueRows, hidden);
+    s1.columnOffset = convDim;
+    ab.columnOffset = convDim + valueRows;
+    bw.segments = {s0, s1, ab};
+    return Projection(448, hidden, std::move(bw));
+  };
+
+  for (const GdnHeadOrder order : {GdnHeadOrder::Tiled, GdnHeadOrder::Grouped}) {
+    Projection gdnIn = makeGdnInput();
+    Projection gdnOut = projection({tensor(backend, Q80, hidden, valueRows)});
+    Projection fullIn = projection({tensor(backend, Q80, 128, hidden), tensor(backend, Q80, 64, hidden),
+                                    tensor(backend, Q80, 64, hidden)});
+    Projection fullOut = projection({tensor(backend, Q80, hidden, 128)});
+    const MoeShape shape{.hiddenSize = hidden,
+                         .experts = 16,
+                         .expertsPerToken = 4,
+                         .expertIntermediateSize = expertWidth,
+                         .sharedSlices = 1,
+                         .sharedGate = true};
+    moe_fixture::Model moeModel = moe_fixture::makeModel(backend, shape, Q4K, true, true);
+    BlockMoeWeights moeWeights = moeModel.weights;
+
+    model::LoraLayerTargets layer0{};
+    layer0.gdnInput = &gdnIn;
+    layer0.gdnOutput = &gdnOut;
+    layer0.gdnOutputHeadOrder = order;
+    layer0.gdnKeyHeads = keyHeads;
+    layer0.gdnValueHeads = valueHeads;
+    layer0.gdnHeadDimension = headDim;
+    layer0.moe = &moeWeights;
+    layer0.sharedSlices = 1;
+
+    model::LoraLayerTargets layer1{};
+    layer1.attentionInput = &fullIn;
+    layer1.attentionOutput = &fullOut;
+
+    std::vector<model::LoraLayerTargets> targets{layer0, layer1};
+    model::QwenTargetWeightsBase weightsBase;
+    weightsBase.manifestFingerprintSha256 = "base";
+    const uint64_t expectedBytes = model::loraAdapterBytes(dir.path(), layout);
+    model::attachLoraAdapter(backend, targets, dir.path(), layout, weightsBase);
+    test::require(weightsBase.actualAllocatedBytes >= expectedBytes &&
+                      weightsBase.actualAllocatedBytes < expectedBytes + (1u << 16),
+                  "GGUF adapter allocation mismatch");
+    test::require(weightsBase.manifestFingerprintSha256 != "base", "GGUF adapter fingerprint not updated");
+
+    // Verify gdnIn has 1 shared A slot (rank 32), updated seg 0 & seg 1, untouched float seg 2.
+    if (!gdnIn.lora || gdnIn.lora.rank != 32 || gdnIn.lora.slots != 1 || gdnIn.lora.segments.size() != 3 ||
+        !gdnIn.lora.segments[0].b || !gdnIn.lora.segments[1].b || gdnIn.lora.segments[2].b ||
+        gdnIn.lora.segments[0].slot != 0 || gdnIn.lora.segments[1].slot != 0)
+      fail("GGUF attn_qkv_gate did not attach 1 shared A slot across gdn-qkv and gdn-z");
+
+    // Check exact B*A for gdnIn segments with tiled->grouped V/Z permutation and scale = alpha/32 = 1.0.
+    const auto checkProduct = [&](const std::string &label, const ProjectionLora &lora, size_t seg,
+                                  const std::vector<float> &srcA, const std::vector<float> &srcB, uint32_t rawRank,
+                                  uint32_t outRows, uint32_t inCols, double scale,
+                                  auto srcRowFor, auto srcColFor) {
+      const auto *aBuf = static_cast<const uint16_t *>(lora.a.plane0.contents()) +
+                         uint64_t{lora.segments[seg].slot} * lora.rank * inCols;
+      const auto *bBuf = static_cast<const uint16_t *>(lora.segments[seg].b.contents());
+      double worst = 0;
+      for (uint32_t r = 0; r < outRows; r += 7)
+        for (uint32_t c = 0; c < inCols; c += 13) {
+          const uint32_t sr = srcRowFor(r), sc = srcColFor(c);
+          double got = 0, want = 0, mag = 0;
+          for (uint32_t j = 0; j < lora.rank; ++j)
+            got += double(bf16ToFloat(bBuf[uint64_t{r} * lora.rank + j])) * bf16ToFloat(aBuf[uint64_t{j} * inCols + c]);
+          for (uint32_t j = 0; j < rawRank; ++j) {
+            const double term = double(srcB[uint64_t{sr} * rawRank + j]) * srcA[uint64_t{j} * inCols + sc];
+            want += scale * term;
+            mag += scale * std::fabs(term);
+          }
+          worst = std::max(worst, std::fabs(got - want) / (mag + 1e-30));
+        }
+      if (!(worst <= 1.0 / 64)) fail(label + ": B A off by " + std::to_string(worst));
+    };
+
+    const uint32_t perKey = valueHeads / keyHeads;
+    const auto t2g = [&](uint32_t head) { return (head % perKey) * keyHeads + (head / perKey); };
+    checkProduct("gdn-qkv", gdnIn.lora, 0, qkvGate.a, qkvGate.b, 32, convDim, hidden, alpha / 32.0,
+                 [&](uint32_t r) {
+                   if (r < keyRows) return r;
+                   const uint32_t off = r - keyRows;
+                   return keyRows + t2g(off / headDim) * headDim + (off % headDim);
+                 },
+                 [](uint32_t c) { return c; });
+    checkProduct("gdn-z", gdnIn.lora, 1, qkvGate.a, qkvGate.b, 32, valueRows, hidden, alpha / 32.0,
+                 [&](uint32_t r) { return convDim + t2g(r / headDim) * headDim + (r % headDim); },
+                 [](uint32_t c) { return c; });
+    // ssm_out has rank 16 -> scale = alpha / 16 = 2.0; columns permuted iff target is Grouped.
+    checkProduct(order == GdnHeadOrder::Tiled ? "ssm_out(Tiled)" : "ssm_out(Grouped)", gdnOut.lora, 0, ssmOut.a,
+                 ssmOut.b, 16, hidden, valueRows, alpha / 16.0, [](uint32_t r) { return r; },
+                 [&](uint32_t c) {
+                   if (order == GdnHeadOrder::Tiled) return c;
+                   return t2g(c / headDim) * headDim + (c % headDim);
+                 });
+    // Shared expert slices populated with rank 16 -> scale 2.0.
+    if (!moeWeights.hasSharedLora() || moeWeights.sharedLora.size() != 1)
+      fail("shared-expert LoRA did not populate 1 slice on MoE block");
+    else {
+      checkProduct("shexp.gate", moeWeights.sharedLora[0].gate.lora, 0, shGate.a, shGate.b, 16, expertWidth, hidden,
+                   alpha / 16.0, [](uint32_t r) { return r; }, [](uint32_t c) { return c; });
+      checkProduct("shexp.up", moeWeights.sharedLora[0].up.lora, 0, shUp.a, shUp.b, 16, expertWidth, hidden,
+                   alpha / 16.0, [](uint32_t r) { return r; }, [](uint32_t c) { return c; });
+      checkProduct("shexp.down", moeWeights.sharedLora[0].down.lora, 0, shDown.a, shDown.b, 16, hidden, expertWidth,
+                   alpha / 16.0, [](uint32_t r) { return r; }, [](uint32_t c) { return c; });
+    }
+
+    // Run gdnIn (with trailing BF16 float segment gdn-ab!) through Linear::add at decode (16, 80) and prefill (200)
+    // and check that quantized segments take the exact LoRA update while gdn-ab stays bit-identical!
+    if (order == GdnHeadOrder::Tiled) {
+      // Build FP64 expected correction from attached BF16 A and B of gdnIn.
+      Update attachedUpdate{gdnIn.lora.rank, {}, {{}, {}, {}}};
+      {
+        const auto *aBuf = static_cast<const uint16_t *>(gdnIn.lora.a.plane0.contents());
+        attachedUpdate.a.emplace_back(uint64_t{gdnIn.lora.rank} * hidden);
+        for (size_t i = 0; i < attachedUpdate.a[0].size(); ++i) attachedUpdate.a[0][i] = bf16ToFloat(aBuf[i]);
+        for (size_t s : {0u, 1u}) {
+          const uint32_t out = gdnIn.blocks().segments[s].outputSize;
+          const auto *bBuf = static_cast<const uint16_t *>(gdnIn.lora.segments[s].b.contents());
+          attachedUpdate.b[s].resize(uint64_t{out} * gdnIn.lora.rank);
+          for (size_t i = 0; i < attachedUpdate.b[s].size(); ++i) attachedUpdate.b[s][i] = bf16ToFloat(bBuf[i]);
+        }
+      }
+      for (const uint32_t rows : {16u, 80u, 200u}) {
+        const LinearPlan p = linear.plan(gdnIn, rows);
+        const std::vector<float> x = activations(rows, hidden);
+        const std::vector<uint16_t> plain = run(backend, linear, p, withoutUpdate(gdnIn), x, {}, "gdnIn plain");
+        const std::vector<uint16_t> updated = run(backend, linear, p, gdnIn, x, {}, "gdnIn lora");
+        const Corrections want = corrections(gdnIn, attachedUpdate, x, rows);
+        const uint32_t activeCols = convDim + valueRows + abRows;
+        // Pack active columns [0, activeCols) for checkUpdate and confirm padding columns [activeCols, outputSize)
+        // stay untouched (kUnwritten).
+        std::vector<uint16_t> plainAct(uint64_t{rows} * activeCols), updAct(uint64_t{rows} * activeCols);
+        Corrections wantAct{std::vector<double>(uint64_t{rows} * activeCols),
+                            std::vector<double>(uint64_t{rows} * activeCols)};
+        for (uint32_t r = 0; r < rows; ++r) {
+          for (uint32_t c = 0; c < activeCols; ++c) {
+            const uint64_t src = uint64_t{r} * gdnIn.outputSize + c;
+            const uint64_t dst = uint64_t{r} * activeCols + c;
+            plainAct[dst] = plain[src];
+            updAct[dst] = updated[src];
+            wantAct.value[dst] = want.value[src];
+            wantAct.bound[dst] = want.bound[src];
+          }
+          for (uint32_t c = activeCols; c < gdnIn.outputSize; ++c) {
+            if (updated[uint64_t{r} * gdnIn.outputSize + c] != kUnwritten) {
+              fail("gdnIn LoRA wrote into trailing padding column " + std::to_string(c));
+              break;
+            }
+          }
+        }
+        checkUpdate(plainAct, updAct, wantAct, {}, rows, activeCols,
+                    "gdnIn fused+float rows " + std::to_string(rows));
+        // Confirm trailing BF16 segment (cols 384..399) is bit-for-bit unchanged.
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t c = convDim + valueRows; c < convDim + valueRows + abRows; ++c)
+            if (plain[uint64_t{r} * gdnIn.outputSize + c] != updated[uint64_t{r} * gdnIn.outputSize + c]) {
+              fail("gdn-ab float segment changed under GDN LoRA at row " + std::to_string(r));
+              break;
+            }
+      }
+    }
+  }
+  section("gguf adapter: mixed-rank scaling (alpha/r), GDN tiled->grouped permutation, ssm_out head order, "
+          "and fused GDN input with trailing BF16 float segment");
+
+  // Rejection cases for GGUF adapters.
+  {
+    const auto rejectGguf = [&](const std::vector<GgufModule> &mods, std::string_view expected,
+                                const std::string &why) {
+      const test::TemporaryDirectory badDir("splash-gguf-lora-bad");
+      test::writeFile(badDir.path() / "adapter.gguf", ggufAdapterBytes(mods, alpha));
+      Projection gdnIn = makeGdnInput();
+      model::LoraLayerTargets layer0{};
+      layer0.gdnInput = &gdnIn;
+      layer0.gdnKeyHeads = keyHeads;
+      layer0.gdnValueHeads = valueHeads;
+      layer0.gdnHeadDimension = headDim;
+      std::vector<model::LoraLayerTargets> targets{layer0};
+      model::QwenTargetWeightsBase w;
+      test::rejects([&] { model::attachLoraAdapter(backend, targets, badDir.path(), layout, w); }, expected, why);
+    };
+    rejectGguf({makeGgufModule("blk.0.ssm_in", convDim, hidden, 16)}, "names no module Splash applies",
+               "unknown GGUF module was accepted");
+    rejectGguf({qkvGate, makeGgufModule("blk.0.attn_qkv", convDim, hidden, 16)},
+               "both fused attn_qkv_gate and unfused GDN input", "mixed fused+unfused GDN input was accepted");
+    rejectGguf({makeGgufModule("blk.0.attn_qkv_gate", convDim + valueRows + 32, hidden, 16)},
+               "does not match its projection", "mismatched GGUF attn_qkv_gate shape was accepted");
+  }
+  section("gguf adapter: unknown modules, mixed fused+unfused GDN inputs, and shape mismatches are refused");
+}
+
+void sharedExpertMoeLora(MetalBackend &backend, const Linear &linear) {
+  // End-to-end GPU test of MoE with shared-expert LoRA:
+  // 1) Gated 1-slice shared expert (Qwen4/Qwen3.6 routing: Softmax, sharedGate=true, sharedSlices=1)
+  // 2) Ungated 2-slice shared expert (Flint routing: SigmoidNormalized, sharedGate=false, sharedSlices=2)
+  constexpr uint32_t hidden = 256, expertWidth = 256;
+  constexpr float alpha = 32.0f;
+
+  for (const bool gated : {true, false}) {
+    const uint32_t slices = gated ? 1u : 2u;
+    const MoeShape shape{.hiddenSize = hidden,
+                         .experts = 16,
+                         .expertsPerToken = gated ? 4u : 6u,
+                         .expertIntermediateSize = expertWidth,
+                         .router = gated ? MoeRouter::Softmax : MoeRouter::SigmoidNormalized,
+                         .sharedSlices = slices,
+                         .sharedGate = gated};
+    moe_fixture::Model baseModel = moe_fixture::makeModel(backend, shape, Q4K, true, true);
+    BlockMoeWeights loraWeights = baseModel.weights;
+
+    const GgufModule shGate = makeGgufModule("blk.0.ffn_gate_shexp", slices * expertWidth, hidden, 16);
+    const GgufModule shUp = makeGgufModule("blk.0.ffn_up_shexp", slices * expertWidth, hidden, 16);
+    const GgufModule shDown = makeGgufModule("blk.0.ffn_down_shexp", hidden, slices * expertWidth, 16);
+    const test::TemporaryDirectory dir("splash-shexp-lora");
+    test::writeFile(dir.path() / "adapter.gguf", ggufAdapterBytes({shGate, shUp, shDown}, alpha));
+    const model::LoraAdapterLayout layout{16, alpha / 16.0f, model::LoraSource::Gguf, alpha};
+
+    model::LoraLayerTargets t0{};
+    t0.moe = &loraWeights;
+    t0.sharedSlices = slices;
+    std::vector<model::LoraLayerTargets> targets{t0};
+    model::QwenTargetWeightsBase wBase;
+    model::attachLoraAdapter(backend, targets, dir.path(), layout, wBase);
+    test::require(loraWeights.hasSharedLora() && loraWeights.sharedLora.size() == slices,
+                  "shared-expert LoRA did not populate expected slices");
+
+    for (const uint32_t rows : {16u, 160u}) {
+      const std::string label =
+          std::string(gated ? "gated-1slice" : "ungated-2slice") + " rows " + std::to_string(rows);
+      const MoePlan plan = MoE::plan(shape, rows, {.expertTile = rows <= 32 ? MoeExpertTile::M8 : MoeExpertTile::M32});
+      const uint32_t storage = (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+      const std::vector<float> x = activations(rows, hidden, 0.5f);
+      const std::vector<float> res = activations(rows, hidden, 0.5f);
+
+      // Run 1: MoE with shared-expert LoRA (MoE skips shared; Linear::addSwiGlu + MoE::addScaledOutput adds it).
+      moe_fixture::Buffers bLora;
+      moe_fixture::allocate(backend, bLora, plan);
+      const Guarded inputBuf = rowsOf(backend, x, hidden, rows, storage);
+      const Guarded resBuf = rowsOf(backend, res, hidden, rows, storage);
+      const Guarded outLora(backend, uint64_t{storage} * hidden * 2, 0xFF);
+      bLora.moe.input = inputBuf.view;
+      bLora.moe.residual = resBuf.view;
+      bLora.moe.output = outLora.view;
+
+      LinearScratchSize scratchSz;
+      for (const SharedExpertSlice &sl : loraWeights.sharedLora) {
+        scratchSz.include(linear.scratchSize(sl.gate.shape(), rows));
+        scratchSz.include(linear.scratchSize(sl.up.shape(), rows));
+        scratchSz.include(linear.scratchSize(sl.down.shape(), rows));
+      }
+      const Scratch linScratch(backend, scratchSz);
+      const Guarded gateScr(backend, uint64_t{storage} * expertWidth * 2, 0xFF);
+      const Guarded interBuf(backend, uint64_t{storage} * expertWidth * 2, 0xFF);
+      const Guarded sharedOut(backend, uint64_t{storage} * hidden * 2, 0xFF);
+      const PrefillFfnBuffers ffnBufs{inputBuf.view, gateScr.view, interBuf.view, linScratch.bindings()};
+
+      CommandGraph graphLora;
+      MoE::addRouting(graphLora, bLora.moe, loraWeights, plan);
+      MoE::addRouted(graphLora, bLora.moe, loraWeights, plan);
+      for (uint32_t s = 0; s < slices; ++s) {
+        const SwiGluProjections projs = loraWeights.sharedLora[s].projections();
+        if (gated) {
+          linear.addSwiGlu(graphLora, projs, ffnBufs, {}, sharedOut.view, rows);
+          MoE::addScaledOutput(graphLora, sharedOut.view, bLora.moe.scratch.routingWeights, bLora.moe.output, rows,
+                               hidden, shape.routesPerToken(), shape.expertsPerToken + s);
+        } else {
+          linear.addSwiGlu(graphLora, projs, ffnBufs, bLora.moe.output, bLora.moe.output, rows);
+        }
+      }
+      static_cast<void>(backend.submitCommandAsync(graphLora.dispatches()).wait());
+      if (!linScratch.intact() || !gateScr.intact() || !interBuf.intact() || !sharedOut.intact() || !outLora.intact())
+        fail(label + ": write past buffer");
+
+      // Run 2: Plain MoE without LoRA (base routed + base shared).
+      moe_fixture::Buffers bBase;
+      moe_fixture::allocate(backend, bBase, plan);
+      const Guarded outBase(backend, uint64_t{storage} * hidden * 2, 0xFF);
+      bBase.moe.input = inputBuf.view;
+      bBase.moe.residual = resBuf.view;
+      bBase.moe.output = outBase.view;
+      CommandGraph graphBase;
+      MoE::addRouting(graphBase, bBase.moe, baseModel.weights, plan);
+      MoE::addRouted(graphBase, bBase.moe, baseModel.weights, plan);
+      static_cast<void>(backend.submitCommandAsync(graphBase.dispatches()).wait());
+
+      // FP64 reference delta between (base shared + LoRA) and (base shared) over all slices,
+      // weighted by sigmoid(x · sharedScalarGate) when gated.
+      const auto loraOut = outLora.halves(), baseOut = outBase.halves();
+      const double scale = double(alpha) / 16.0;
+      const uint32_t totalW = slices * expertWidth;
+      double prod = 0, sq = 0, errSq = 0, outSq = 0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        double gateScalar = 1.0;
+        if (gated) {
+          double dot = 0.0;
+          for (uint32_t k = 0; k < hidden; ++k) dot += double(x[uint64_t{r} * hidden + k]) * baseModel.sharedGate.values[k];
+          gateScalar = 1.0 / (1.0 + std::exp(-dot));
+        }
+        // Compute base and LoRA hidden states for all slices.
+        std::vector<double> hBase(totalW), hLora(totalW);
+        std::vector<double> tGate(16, 0.0), tUp(16, 0.0);
+        for (uint32_t j = 0; j < 16; ++j)
+          for (uint32_t k = 0; k < hidden; ++k) {
+            const double xv = x[uint64_t{r} * hidden + k];
+            tGate[j] += double(shGate.a[uint64_t{j} * hidden + k]) * xv;
+            tUp[j] += double(shUp.a[uint64_t{j} * hidden + k]) * xv;
+          }
+        for (uint32_t w = 0; w < totalW; ++w) {
+          double g0 = 0, u0 = 0, dg = 0, du = 0;
+          for (uint32_t k = 0; k < hidden; ++k) {
+            const double xv = x[uint64_t{r} * hidden + k];
+            g0 += double(baseModel.shared[0].row(w)[k]) * xv;
+            u0 += double(baseModel.shared[1].row(w)[k]) * xv;
+          }
+          for (uint32_t j = 0; j < 16; ++j) {
+            dg += scale * double(shGate.b[uint64_t{w} * 16 + j]) * tGate[j];
+            du += scale * double(shUp.b[uint64_t{w} * 16 + j]) * tUp[j];
+          }
+          hBase[w] = u0 * silu(g0);
+          hLora[w] = (u0 + du) * silu(g0 + dg);
+        }
+        std::vector<double> tDown(16, 0.0);
+        for (uint32_t j = 0; j < 16; ++j)
+          for (uint32_t w = 0; w < totalW; ++w) tDown[j] += double(shDown.a[uint64_t{j} * totalW + w]) * hLora[w];
+        for (uint32_t c = 0; c < hidden; ++c) {
+          double yBase = 0, yLora = 0;
+          for (uint32_t s = 0; s < slices; ++s) {
+            const float *downRow = baseModel.shared[2].row(uint64_t{s} * hidden + c);
+            for (uint32_t w = 0; w < expertWidth; ++w) {
+              yBase += double(downRow[w]) * hBase[s * expertWidth + w];
+              yLora += double(downRow[w]) * hLora[s * expertWidth + w];
+            }
+          }
+          for (uint32_t j = 0; j < 16; ++j) yLora += scale * double(shDown.b[uint64_t{c} * 16 + j]) * tDown[j];
+          const double wantDelta = gateScalar * (yLora - yBase);
+          const double bVal = bf16ToFloat(baseOut[uint64_t{r} * hidden + c]);
+          const double lVal = bf16ToFloat(loraOut[uint64_t{r} * hidden + c]);
+          const double gotDelta = lVal - bVal;
+          prod += gotDelta * wantDelta;
+          sq += wantDelta * wantDelta;
+          errSq += (gotDelta - wantDelta) * (gotDelta - wantDelta);
+          outSq += std::max(bVal * bVal, lVal * lVal);
+        }
+      }
+      const double slope = sq ? prod / sq : 1.0;
+      const double relOutRmse = outSq ? std::sqrt(errSq / outSq) : 0.0;
+      if (!(std::fabs(slope - 1.0) <= 0.02) || !(relOutRmse <= 0.015))
+        fail(label + ": slope=" + std::to_string(slope) + " relOutRmse=" + std::to_string(relOutRmse));
+    }
+  }
+  section("shared-expert MoE LoRA: gated 1-slice (Qwen4/3.6) and ungated 2-slice (Flint) match fp64 reference");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -724,6 +1154,8 @@ int main(int argc, char **argv) {
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill), StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       adapter(backend);
+      ggufAdapterAndGdn(backend, linear);
+      sharedExpertMoeLora(backend, linear);
     } catch (const std::exception &e) {
       std::cerr << "lora-projection: FAIL: " << e.what() << '\n';
       return 1;

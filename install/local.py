@@ -74,12 +74,12 @@ def prepare_local_model(
     vision tower is in its checkpoint, and it serves images unless
     language_only, or unless the engine refuses its tower and its family
     serves text instead (Inkling-2-Mini), which a printed line says.
-    lora: the directory of a PEFT LoRA adapter trained for the target
-    (adapter_config.json and adapter_model.safetensors), which the engine
-    applies to the target's projections as it runs, the quantized weights
-    unchanged. Its modules are those of the layers' attention and dense FFN
-    projections (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj,
-    down_proj) at one rank; the engine refuses any other when it loads.
+    lora: a GGUF LoRA adapter file, a directory containing one GGUF LoRA
+    adapter file, or the directory of a PEFT LoRA adapter trained for the
+    target (adapter_config.json and adapter_model.safetensors), which the
+    engine applies to the target's projections as it runs, the quantized
+    weights unchanged. Supported modules are attention, GDN, dense FFN, and
+    MoE shared-expert FFN; the engine refuses any other when it loads.
     language_only: serve text only.
     models_dir: where prepared models are kept, Splash's own models
     directory by default. Preparations there run one at a time, beside the
@@ -175,9 +175,35 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
 
 
 def _lora_files(lora):
-    """The assembly's files of the PEFT LoRA adapter in the directory lora
-    (assembly.LORA_FILES), which the engine checks as it loads them."""
+    """The assembly's files of the LoRA adapter at lora: a GGUF LoRA file, a
+    PEFT LoRA directory (assembly.LORA_FILES), or a directory holding one GGUF
+    LoRA file, which the engine checks as it loads them."""
+    if lora.is_file():
+        if not lora.name.endswith(".gguf"):
+            raise ModelError(
+                f"lora {lora} is not a GGUF LoRA file or a PEFT LoRA adapter's directory"
+            )
+        return {assembly.GGUF_LORA: lora}
+    if not lora.is_dir():
+        raise ModelError(f"lora {lora} does not exist")
     files = {"lora/" + name: lora / name for name in assembly.LORA_FILES}
+    has_peft = any(path.is_file() for path in files.values())
+    ggufs = sorted(
+        path
+        for path in lora.iterdir()
+        if path.is_file() and path.name.endswith(".gguf")
+    )
+    if has_peft and ggufs:
+        raise ModelError(
+            f"lora {lora} holds both PEFT adapter files and a GGUF file; pass one adapter"
+        )
+    if ggufs and not has_peft:
+        if len(ggufs) > 1:
+            names = ", ".join(path.name for path in ggufs)
+            raise ModelError(
+                f"lora {lora} holds several GGUF files ({names}); pass the adapter's file"
+            )
+        return {assembly.GGUF_LORA: ggufs[0]}
     missing = [path.name for path in files.values() if not path.is_file()]
     if missing:
         raise ModelError(

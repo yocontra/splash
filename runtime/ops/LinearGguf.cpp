@@ -310,12 +310,31 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); })) {
     // The quantized segments, which precede the float ones, run the plan's tiles.
     addGgufFloatSegments(graph, b, p, plan);
-    BlockWeights weights{segments};
-    std::erase_if(weights.segments, [](const QuantizedSegment &s) { return s.isFloat(); });
+    BlockWeights weights;
+    LinearLora quantizedLora;
+    LinearBuffers quantizedBuffers = b;
+    if (b.lora) {
+      quantizedLora.t = b.lora->t;
+      quantizedLora.tStride = b.lora->tStride;
+      quantizedLora.rank = b.lora->rank;
+      quantizedLora.rows = b.lora->rows;
+      quantizedBuffers.lora = &quantizedLora;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < segments.size(); ++i) {
+      if (segments[i].isFloat()) {
+        if (b.lora && i < b.lora->terms.size() && b.lora->terms[i].b)
+          throw std::invalid_argument("float segments take no fused LoRA correction");
+        continue;
+      }
+      weights.segments.push_back(segments[i]);
+      if (b.lora && i < b.lora->terms.size() && kept < quantizedLora.terms.size())
+        quantizedLora.terms[kept++] = b.lora->terms[i];
+    }
     if (!weights.segments.empty()) {
       Projection quantized(p.outputSize, p.inputSize, std::move(weights));
       quantized.rotation = p.rotation;
-      addGguf(graph, b, quantized, plan, gate);
+      addGguf(graph, quantizedBuffers, quantized, plan, gate);
     }
     return;
   }

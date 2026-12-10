@@ -249,6 +249,17 @@ class MoeExpertStream;
 // passes multiply their fp32 sums by before rounding them (the gate's and up's
 // before the activation): a GGUF's per-expert .scale beside an experts tensor
 // of any format, 1 where the source holds none.
+// One slice of a MoE block's shared expert wrapped as Projections so ops::Linear
+// runs its SwiGLU with LoRA updates (ProjectionLora) when an adapter targets it.
+struct SharedExpertSlice final {
+  Projection gate;
+  Projection up;
+  Projection down;
+
+  [[nodiscard]] bool hasLora() const noexcept { return gate.lora || up.lora || down.lora; }
+  [[nodiscard]] SwiGluProjections projections() const noexcept { return {&gate, &up, &down}; }
+};
+
 struct BlockMoeWeights final {
   QuantizedSegment router;           // [experts][hidden]
   QuantizedSegment sharedScalarGate; // [1][hidden]
@@ -264,6 +275,11 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // Non-empty only when a LoRA adapter updates the shared expert: one entry per
+  // shared slice, sharing the planes of gate/up/down.shared.
+  std::vector<SharedExpertSlice> sharedLora;
+
+  [[nodiscard]] bool hasSharedLora() const noexcept { return !sharedLora.empty(); }
 };
 
 // The one chunk of a block whose routed segments hold all its `slots`
@@ -531,6 +547,12 @@ struct MoE final {
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);
+  // Adds a shared-expert slice's output scaled by its routing weight
+  // (routingWeights[row * routesPerRow + routeSlot]) onto `output`, for a
+  // gated shared expert whose SwiGLU ran through ops::Linear with LoRA.
+  static void addScaledOutput(metal::CommandGraph &graph, const metal::MetalBuffer &sharedOutput,
+                              const metal::MetalBuffer &routingWeights, const metal::MetalBuffer &output,
+                              uint32_t rows, uint32_t hiddenSize, uint32_t routesPerRow, uint32_t routeSlot);
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into

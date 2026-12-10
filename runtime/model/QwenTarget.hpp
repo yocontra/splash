@@ -136,6 +136,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // Whether any MoE block runs its shared expert through Linear::addSwiGlu
+  // because a LoRA adapter updates it.
+  bool sharedExpertLora = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
@@ -163,6 +166,14 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
+  // The widest dense SwiGLU intermediate width the target runs (dense FFN
+  // layers' intermediateSize, or a MoE block's shared-expert slice width when
+  // shared-expert LoRA runs it through Linear::addSwiGlu).
+  [[nodiscard]] uint32_t denseFfnWidth() const noexcept {
+    uint32_t width = intermediateSize;
+    for (const ops::ProjectionShape &shape : gateUpProjections) width = std::max(width, shape.outputSize);
+    return width;
+  }
   // The window the target serves with its RoPE scaling, which everything
   // sized by the context follows (ModelDescriptor::capabilities).
   [[nodiscard]] uint32_t contextTokens() const noexcept { return servedContextTokens(ropeScaling); }
@@ -225,6 +236,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
            sized(prefillProjections) && sized(decodeProjections) &&
+           (!sharedExpertLora || (sharedExpertSlices && sized(gateUpProjections))) &&
            ((ffnKind == QwenFfnKind::Dense && dense) ||
             (ffnKind == QwenFfnKind::SparseMoe && moeBlockShape().valid() && (!leadingDenseLayers || dense)));
   }
@@ -319,6 +331,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer gdnOutput;
   metal::MetalBuffer denseGateScratch;
   metal::MetalBuffer denseIntermediate;
+  metal::MetalBuffer sharedExpertOutput;
   metal::MetalBuffer fullPacked;
   metal::MetalBuffer fullQueries;
   metal::MetalBuffer attentionPartials;
@@ -480,7 +493,14 @@ template <class Weights>
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
   for (const auto &layer : weights.layers) {
     includeMixer(geometry, layer.mixer);
-    if (const ops::BlockMoeWeights *block = qwenMoeBlock(layer)) moeBlocks.push_back(block);
+    if (const ops::BlockMoeWeights *block = qwenMoeBlock(layer)) {
+      moeBlocks.push_back(block);
+      if (block->hasSharedLora()) {
+        geometry.sharedExpertLora = true;
+        for (const ops::SharedExpertSlice &slice : block->sharedLora)
+          includeDenseFfn(geometry, slice.projections());
+      }
+    }
     if (const std::optional<ops::SwiGluProjections> dense = denseFfn(layer)) includeDenseFfn(geometry, *dense);
   }
   includeFamilyProjections(geometry, weights);
@@ -795,6 +815,10 @@ protected:
                           ops::SwiGluProjections ffn, metal::MetalBuffer residual, metal::MetalBuffer output) const;
   void addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights &norm, const ops::BlockMoeWeights &ffn,
                             metal::MetalBuffer residual, metal::MetalBuffer output) const;
+  // Runs a MoE block's shared expert through Linear::addSwiGlu when a LoRA
+  // adapter updates it, scaling by the router's shared-gate weight where the
+  // family gates its shared expert.
+  void addPrefillSharedLora(PrefillStep &step, const ops::BlockMoeWeights &ffn) const;
   // The head of a target whose last layer's rows read a final RMS norm,
   // `finalNorm`, into `finalHidden`, as addHeadBatch takes them, on
   // `linear`'s plans (addHead).

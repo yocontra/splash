@@ -265,7 +265,7 @@ inline void moe_group_routes_phase(
   // passes beside the load, its absent bit parked in first_rows until the
   // counts are in.
   uint slot = 0;
-  if (params.streamed && thread_index < params.experts) {
+  if ((params.streamed & MOE_GROUP_STREAMED) && thread_index < params.experts) {
     slot = slots[thread_index];
     expert_slots[thread_index] = slot;
   }
@@ -298,14 +298,15 @@ inline void moe_group_routes_phase(
       prefix += simd_totals[group];
     total += simd_totals[group];
   }
+  const uint active_shared = (params.streamed & MOE_GROUP_SKIP_SHARED) ? 0u : Shared;
   const uint shared_tiles =
-      (params.rows + params.tile_rows - 1) / params.tile_rows;
-  const uint resident = total.x + Shared * shared_tiles;
+      active_shared ? (params.rows + params.tile_rows - 1) / params.tile_rows : 0u;
+  const uint resident = total.x + active_shared * shared_tiles;
   // The shared slices' rows follow the resident experts', and the absent
   // experts' theirs.
   const uint shared_first_row = total.z;
   const uint tile_offset = absent ? resident + prefix.y : prefix.x;
-  const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+  const uint first_row = absent ? shared_first_row + active_shared * params.rows + prefix.w : prefix.z;
   first_rows[thread_index] = first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
     tiles[tile_offset + tile] = MoeTileDescriptor{
@@ -327,9 +328,11 @@ inline void moe_group_routes_phase(
     route_rows[route] = row;
   }
 
-  // Slice s's tiles and grouped rows follow slice s - 1's.
+  // Slice s's tiles and grouped rows follow slice s - 1's; when
+  // MOE_GROUP_SKIP_SHARED is set, shared tiles are omitted and shared routes
+  // stay ~0u so the combine skips them while Linear applies the shared LoRA.
   for (uint tile = thread_index; tile < shared_tiles; tile += Slots) {
-    for (uint slice = 0; slice < Shared; ++slice)
+    for (uint slice = 0; slice < active_shared; ++slice)
       tiles[total.x + slice * shared_tiles + tile] = MoeTileDescriptor{
           params.experts + slice,
           min(params.tile_rows, params.rows - tile * params.tile_rows),
@@ -338,9 +341,13 @@ inline void moe_group_routes_phase(
   for (uint row = thread_index; row < params.rows; row += Slots) {
     for (uint slice = 0; slice < Shared; ++slice) {
       const uint route = row * routes_per_row + params.top_k + slice;
-      const uint grouped = shared_first_row + slice * params.rows + row;
-      grouped_routes[grouped] = route;
-      route_rows[route] = grouped;
+      if (active_shared) {
+        const uint grouped = shared_first_row + slice * params.rows + row;
+        grouped_routes[grouped] = route;
+        route_rows[route] = grouped;
+      } else {
+        route_rows[route] = ~0u;
+      }
     }
   }
   if (thread_index == 0) {
@@ -501,6 +508,29 @@ kernel void moe_combine_vec(
     lo += weight * float4(as_type<bfloat4>(exp.xy));
     hi += weight * float4(as_type<bfloat4>(exp.zw));
   }
+  *reinterpret_cast<device uint4 *>(output + base) =
+      uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
+}
+
+// Adds a shared-expert slice's output scaled by its routing weight onto the
+// MoE combine's output rows: one 32-thread simdgroup per 256-element tile.
+kernel void moe_add_scaled(
+    device const bfloat *shared_output [[buffer(0)]],
+    device const float *routing_weights [[buffer(1)]],
+    device bfloat *output [[buffer(2)]],
+    constant MoeScaleAddParams &params [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = group.x;
+  const uint dimension = group.y * 256 + lane * 8;
+  if (row >= params.rows || dimension >= params.hidden_size)
+    return;
+  const float weight = routing_weights[ulong(row) * params.routes_per_row + params.route_slot];
+  const ulong base = ulong(row) * params.hidden_size + dimension;
+  const uint4 cur = *reinterpret_cast<device const uint4 *>(output + base);
+  const uint4 add = *reinterpret_cast<device const uint4 *>(shared_output + base);
+  const float4 lo = float4(as_type<bfloat4>(cur.xy)) + weight * float4(as_type<bfloat4>(add.xy));
+  const float4 hi = float4(as_type<bfloat4>(cur.zw)) + weight * float4(as_type<bfloat4>(add.zw));
   *reinterpret_cast<device uint4 *>(output + base) =
       uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
 }

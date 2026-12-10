@@ -736,8 +736,8 @@ def parse_args(argv=None):
     model.add_argument(
         "--lora",
         type=_local_path,
-        metavar="DIR",
-        help="local PEFT LoRA adapter directory, applied to the model as it runs "
+        metavar="PATH",
+        help="local GGUF LoRA file or PEFT LoRA adapter directory, applied to the model as it runs "
         "(requires --model-dir)",
     )
     model.add_argument(

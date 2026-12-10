@@ -360,13 +360,19 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
     throw std::invalid_argument("a projection with a LoRA update writes bf16 rows");
   const ProjectionLora *first = gate ? &gate->lora : &p.lora, *second = gate ? &p.lora : nullptr;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  const auto hasFloat = [](const Projection &proj) {
-    return std::any_of(proj.blocks().segments.begin(), proj.blocks().segments.end(),
-                       [](const QuantizedSegment &s) { return s.isFloat(); });
+  // A fused decode plan adds LoRA to quantized segments alone; float segments
+  // that carry no update (such as GDN alpha/beta beside updated qkv/z) run
+  // separately in addGguf while the quantized segments keep fused LoRA.
+  const auto hasUpdatedFloat = [](const Projection &proj) {
+    if (!proj.lora) return false;
+    const std::vector<QuantizedSegment> &segs = proj.blocks().segments;
+    for (size_t i = 0; i < segs.size(); ++i)
+      if (segs[i].isFloat() && i < proj.lora.segments.size() && proj.lora.segments[i].b) return true;
+    return false;
   };
   LinearLora corrections;
-  if (takesLora(selected) && segments.size() <= corrections.terms.size() && !hasFloat(p) &&
-      (!gate || !hasFloat(*gate))) {
+  if (takesLora(selected) && segments.size() <= corrections.terms.size() && !hasUpdatedFloat(p) &&
+      (!gate || !hasUpdatedFloat(*gate))) {
     const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, second, b.scratch.loraDown, true);
     corrections.t = down.t;
     corrections.tStride = down.stride;
@@ -474,7 +480,11 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
   }
-  addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
+  if (residual)
+    addResidualProjection(graph, b.intermediate, *ffn.down, std::move(residual), std::move(output), rows, b.scratch,
+                          chunkRows);
+  else
+    addProjection(graph, b.intermediate, *ffn.down, std::move(output), rows, b.scratch, chunkRows);
 }
 
 } // namespace splash::ops

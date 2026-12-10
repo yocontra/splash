@@ -428,6 +428,25 @@ void QwenTarget::addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights 
   ops::MoE::addRouting(step.graph, step.ffn, ffn, *step.moe);
 }
 
+void QwenTarget::addPrefillSharedLora(PrefillStep &step, const ops::BlockMoeWeights &ffn) const {
+  if (!ffn.hasSharedLora()) return;
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const ops::Linear &linear = this->linear(step);
+  const uint32_t rows = step.outputRows();
+  const ops::PrefillFfnBuffers buffers = b.ffn();
+  const ops::MoeShape shape = geometry_.moeShape();
+  for (uint32_t slice = 0; slice < ffn.sharedLora.size(); ++slice) {
+    const ops::SwiGluProjections projections = ffn.sharedLora[slice].projections();
+    if (shape.sharedGate) {
+      linear.addSwiGlu(step.graph, projections, buffers, {}, b.sharedExpertOutput, rows, step.rows);
+      ops::MoE::addScaledOutput(step.graph, b.sharedExpertOutput, step.ffn.scratch.routingWeights, step.ffn.output,
+                                rows, geometry_.hiddenSize, shape.routesPerToken(), shape.expertsPerToken + slice);
+    } else {
+      linear.addSwiGlu(step.graph, projections, buffers, step.ffn.output, step.ffn.output, rows, step.rows);
+    }
+  }
+}
+
 void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear,
                                    const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
@@ -563,7 +582,10 @@ private:
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }
   void addPrefillExperts(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
-    if (const ops::BlockMoeWeights *ffn = moe(index)) ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
+    if (const ops::BlockMoeWeights *ffn = moe(index)) {
+      ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
+      addPrefillSharedLora(step, *ffn);
+    }
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);

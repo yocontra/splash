@@ -225,13 +225,15 @@ namespace {
 // that of a step whose passes run around its load (MoE::add).
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
+  const uint32_t flags = (weights.stream ? MOE_GROUP_STREAMED : 0u) |
+                         (weights.hasSharedLora() ? MOE_GROUP_SKIP_SHARED : 0u);
   return {plan.rows(),
           shape.expertsPerToken,
           plan.tileRows(),
           shape.experts,
           shape.expertIntermediateSize / GGUF_STAGED_COLUMNS,
           shape.hiddenSize / GGUF_TILE_COLUMNS,
-          weights.stream != nullptr,
+          flags,
           0};
 }
 
@@ -385,6 +387,20 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   }
   addCombine(graph, buffers, plan, convolution);
+}
+
+void MoE::addScaledOutput(metal::CommandGraph &graph, const metal::MetalBuffer &sharedOutput,
+                          const metal::MetalBuffer &routingWeights, const metal::MetalBuffer &output,
+                          uint32_t rows, uint32_t hiddenSize, uint32_t routesPerRow, uint32_t routeSlot) {
+  if (!rows || !hiddenSize || hiddenSize % 8 || !routesPerRow || routeSlot >= routesPerRow)
+    throw std::invalid_argument("invalid MoE shared-expert scale-add parameters");
+  const uint64_t rowBytes = uint64_t{rows} * hiddenSize * sizeof(uint16_t);
+  requireBytes(sharedOutput, rowBytes, "MoE shared-expert output");
+  requireBytes(output, rowBytes, "MoE output");
+  requireBytes(routingWeights, uint64_t{rows} * routesPerRow * sizeof(float), "MoE routing weights");
+  graph.add("moe_add_scaled", {sharedOutput, routingWeights, output},
+            MoeScaleAddParams{rows, hiddenSize, routesPerRow, routeSlot}, {rows, (hiddenSize + 255) / 256, 1},
+            {32, 1, 1});
 }
 
 void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,

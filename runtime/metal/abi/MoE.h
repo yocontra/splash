@@ -93,6 +93,13 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 // groupings route every row. Only a streamed grouping, of a step whose passes
 // run around its load, reads the MoE block's slot table (MoeTileCount) and
 // copies it for the passes beside the load.
+// Flags in MoeGroupParams::streamed:
+// - MOE_GROUP_STREAMED: the block's routed experts stream through a store.
+// - MOE_GROUP_SKIP_SHARED: omit shared-expert tiles and mark shared routes
+//   unfilled (~0u) so Linear runs the shared expert with its LoRA updates.
+#define MOE_GROUP_STREAMED 1u
+#define MOE_GROUP_SKIP_SHARED 2u
+
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;
@@ -318,6 +325,18 @@ struct MoeCombineParams {
 
 static_assert(sizeof(MoeCombineParams) == 12,
               "MoE combine parameters are 12 bytes on both sides");
+
+// Adds a shared-expert slice's output scaled by its routing weight onto the
+// MoE combine's output rows (moe_add_scaled, kernels/shared/moe.metal).
+struct MoeScaleAddParams {
+  uint32_t rows;
+  uint32_t hidden_size;
+  uint32_t routes_per_row;
+  uint32_t route_slot;
+};
+
+static_assert(sizeof(MoeScaleAddParams) == 16,
+              "MoE scale-add parameters are 16 bytes on both sides");
 
 // A verify step's combine with the short convolution of its rows
 // (moe_combine_convolution, ops::MoeCombineConvolution): the combine's, and

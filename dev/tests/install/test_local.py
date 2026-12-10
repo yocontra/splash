@@ -211,6 +211,40 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, lora=adapter)
 
+    def test_a_gguf_lora_file_or_directory_is_linked_for_the_engine(self):
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        draft = draft_dir(self.root / "draft", MOE)
+        adapter_dir = self.root / "gguf-lora"
+        adapter_dir.mkdir()
+        adapter_file = adapter_dir / "qwen4-lora-f16.gguf"
+        adapter_file.write_bytes(b"GGUF-adapter-v1")
+        without = self.prepare(target, draft)
+        prepared_file = self.prepare(target, draft, lora=adapter_file)
+        record = assembly.verify(prepared_file, full=True)
+        self.assertEqual(
+            [name for name in record["files"] if name.startswith("lora/")],
+            [assembly.GGUF_LORA],
+        )
+        self.assertEqual((prepared_file / assembly.GGUF_LORA).readlink(), adapter_file)
+        self.assertNotEqual(prepared_file, without)
+        # A directory containing one GGUF file links the same adapter.
+        prepared_dir = self.prepare(target, draft, lora=adapter_dir)
+        self.assertEqual((prepared_dir / assembly.GGUF_LORA).readlink(), adapter_file)
+        # A non-GGUF file, multiple GGUFs in a directory, or mixed PEFT + GGUF are refused.
+        other = self.root / "not-gguf.bin"
+        other.write_bytes(b"bin")
+        with self.assertRaisesRegex(local.ModelError, "is not a GGUF LoRA file"):
+            self.prepare(target, draft, lora=other)
+        (adapter_dir / "second.gguf").write_bytes(b"GGUF-second")
+        with self.assertRaisesRegex(local.ModelError, "holds several GGUF files"):
+            self.prepare(target, draft, lora=adapter_dir)
+        (adapter_dir / "second.gguf").unlink()
+        (adapter_dir / "adapter_config.json").write_text("{}")
+        with self.assertRaisesRegex(
+            local.ModelError, "holds both PEFT adapter files and a GGUF file"
+        ):
+            self.prepare(target, draft, lora=adapter_dir)
+
     def test_a_gguf_projector_is_loaded_when_mmproj_names_it(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)

@@ -1253,6 +1253,66 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   return {static_cast<uint32_t>(rank), scaleFloat};
 }
 
+// A llama.cpp/Splash GGUF LoRA adapter's metadata and module ranks: every
+// module's update is (adapter.lora.alpha / tensor_rank) B (A x).
+LoraAdapterLayout describeGgufLoraAdapter(const std::filesystem::path &path, std::string_view expectedArchitecture) {
+  const OpenGguf gguf({path});
+  const GgufMetadata &meta = gguf.file().metadata();
+  if (meta.stringValue("general.type").value_or("") != "adapter")
+    throw std::invalid_argument("the GGUF LoRA adapter's general.type is not adapter");
+  if (meta.stringValue("adapter.type").value_or("") != "lora")
+    throw std::invalid_argument("the GGUF adapter's adapter.type is not lora");
+  const std::string architecture = meta.architecture();
+  if (!architecture.empty() && architecture != expectedArchitecture)
+    throw std::invalid_argument("the GGUF LoRA adapter's architecture " + architecture +
+                                " does not match target architecture " + std::string(expectedArchitecture));
+  std::optional<double> alpha = meta.floatValue("adapter.lora.alpha");
+  if (!alpha)
+    if (const std::optional<uint64_t> whole = meta.unsignedValue("adapter.lora.alpha"))
+      alpha = static_cast<double>(*whole);
+  if (!alpha || !std::isfinite(*alpha) || *alpha <= 0.0)
+    throw std::invalid_argument("the GGUF LoRA adapter's adapter.lora.alpha is missing or not positive");
+  uint32_t maxRank = 0;
+  for (const GgufTensor &tensor : gguf.file().tensors()) {
+    const std::string_view name = tensor.name;
+    if (!name.ends_with(".lora_a")) continue;
+    if (tensor.dims.size() != 2 || tensor.dims[1] < 1 || tensor.dims[1] > LoraAdapterLayout::kMaximumRank)
+      throw std::invalid_argument("the GGUF LoRA adapter tensor rank is not in [1, " +
+                                  std::to_string(LoraAdapterLayout::kMaximumRank) + "]: " + tensor.name);
+    maxRank = std::max(maxRank, static_cast<uint32_t>(tensor.dims[1]));
+  }
+  if (!maxRank) throw std::invalid_argument("the GGUF LoRA adapter holds no lora_a tensors");
+  const float alphaFloat = static_cast<float>(*alpha);
+  const float scaleFloat = static_cast<float>(*alpha / double(maxRank));
+  if (!std::isfinite(alphaFloat) || alphaFloat <= 0.0f || !std::isfinite(scaleFloat) || scaleFloat <= 0.0f)
+    throw std::invalid_argument("the GGUF LoRA adapter's alpha or scale is not a positive finite float");
+  return {maxRank, scaleFloat, LoraSource::Gguf, alphaFloat};
+}
+
+// The adapter in `directory` (root / "lora"): a PEFT safetensors checkpoint or
+// a single GGUF adapter file.
+LoraAdapterLayout describeLoraDirectory(const std::filesystem::path &directory, const TargetLayout &target) {
+  const bool hasPeftConfig = std::filesystem::exists(directory / "adapter_config.json");
+  const bool hasPeftWeights = std::filesystem::exists(directory / "adapter_model.safetensors");
+  std::vector<std::filesystem::path> ggufs;
+  if (std::filesystem::is_directory(directory)) {
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+      if (entry.path().extension() == ".gguf" && std::filesystem::is_regular_file(entry.path()))
+        ggufs.push_back(entry.path());
+    }
+  }
+  if (!ggufs.empty()) {
+    if (hasPeftConfig || hasPeftWeights)
+      throw std::invalid_argument("the LoRA adapter directory holds both PEFT and GGUF adapter files");
+    if (ggufs.size() > 1)
+      throw std::invalid_argument("the LoRA adapter directory holds more than one GGUF file");
+    const std::string_view architecture =
+        std::visit([](const auto &layout) { return layout.ggufArchitecture; }, target);
+    return describeGgufLoraAdapter(ggufs.front(), architecture);
+  }
+  return describeLoraAdapter(readObject(directory / "adapter_config.json", "LoRA adapter config"));
+}
+
 } // namespace
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
@@ -1275,7 +1335,7 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
       if (std::holds_alternative<Inkling2LoopLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      result.lora = describeLoraAdapter(readObject(root / "lora" / "adapter_config.json", "LoRA adapter config"));
+      result.lora = describeLoraDirectory(root / "lora", result.target);
     }
     return result;
   }

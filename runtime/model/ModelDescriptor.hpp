@@ -46,12 +46,21 @@ template <class Use> constexpr void forEachFamily(Use use) {
 enum class TargetSource : uint8_t { Safetensors = 1, Gguf };
 enum class VisionSource : uint8_t { Safetensors = 1, Gguf, None };
 
+// Where a LoRA adapter comes from: a PEFT safetensors checkpoint
+// (adapter_config.json + adapter_model.safetensors) or a llama.cpp/Splash GGUF
+// adapter (adapter.gguf or a single *.gguf in lora/).
+enum class LoraSource : uint8_t { Safetensors = 1, Gguf };
+
 // A LoRA adapter the model's root holds beside its target, in lora/
-// (model/LoraAdapter.hpp): every module has `rank`, and its update is
-// `scale` B (A x), the adapter's lora_alpha over its rank.
+// (model/LoraAdapter.hpp): `rank` is the PEFT rank or a GGUF adapter's largest
+// module rank, `scale` is `alpha / rank` (or rsLoRA's `alpha / sqrt(rank)`),
+// and `alpha` is lora_alpha (used per module as `alpha / module_rank` for GGUF
+// adapters).
 struct LoraAdapterLayout final {
   uint32_t rank = 0;
   float scale = 0.0f;
+  LoraSource source = LoraSource::Safetensors;
+  float alpha = 0.0f;
   // The most rank an adapter may have.
   static constexpr uint32_t kMaximumRank = 256;
   bool operator==(const LoraAdapterLayout &) const = default;

@@ -1426,6 +1426,75 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
       text(fixtures / "inkling-2-mini" / "config.json"), text(fixtures / "inkling-2-mini" / "draft" / "config.json")};
   rejects([&] { static_cast<void>(inspect(inkling, plain)); }, "Splash applies no LoRA adapter to Inkling-2-Mini",
           "an Inkling-2-Mini adapter was accepted");
+
+  // A GGUF LoRA adapter (adapter.gguf in lora/) reports its max rank, alpha,
+  // and Gguf source, and rejects wrong type, architecture, alpha, rank, or
+  // mixed PEFT + GGUF directories.
+  const SourceModel qwen4 =
+      mlxModel(fixtures, "qwen3.8-flash-next").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const auto inspectGguf = [&](const SourceModel &model, const std::vector<test_gguf::Key> &keys,
+                               const std::vector<test_gguf::Tensor> &tensors, bool alsoPeft = false) {
+    const test::TemporaryDirectory root("splash-gguf-lora-config");
+    std::filesystem::create_directory(root.path() / "draft");
+    std::filesystem::create_directory(root.path() / "lora");
+    test::writeFile(root.path() / "model.json", model.record);
+    test::writeFile(root.path() / "config.json", model.config);
+    test::writeFile(root.path() / "draft" / "config.json", model.draft);
+    test::writeFile(root.path() / "lora" / "adapter.gguf", test_gguf::file(keys, tensors));
+    if (alsoPeft) test::writeFile(root.path() / "lora" / "adapter_config.json", plain);
+    return model::inspectModelRoot(root.path());
+  };
+  const auto f16Tensor = [](std::string name, uint64_t ne0, uint64_t ne1) {
+    return test_gguf::Tensor{std::move(name), {ne0, ne1}, 1 /* F16 */, test_gguf::Bytes(ne0 * ne1 * 2, 0)};
+  };
+  const std::vector<test_gguf::Key> validKeys{
+      test_gguf::stringKey("general.architecture", "qwen4exp"),
+      test_gguf::stringKey("general.type", "adapter"),
+      test_gguf::stringKey("adapter.type", "lora"),
+      test_gguf::float32Key("adapter.lora.alpha", 32.0f),
+  };
+  const std::vector<test_gguf::Tensor> validTensors{
+      f16Tensor("blk.0.attn_qkv_gate.weight.lora_a", 64, 32),
+      f16Tensor("blk.0.attn_qkv_gate.weight.lora_b", 32, 128),
+      f16Tensor("blk.0.ssm_out.weight.lora_a", 64, 16),
+      f16Tensor("blk.0.ssm_out.weight.lora_b", 16, 64),
+  };
+  require(inspectGguf(qwen4, validKeys, validTensors).lora ==
+              model::LoraAdapterLayout{32, 1.0f, model::LoraSource::Gguf, 32.0f},
+          "a GGUF LoRA adapter did not produce the expected rank, scale, source, and alpha");
+  rejects([&] { static_cast<void>(inspectGguf(qwen4, validKeys, validTensors, true)); },
+          "holds both PEFT and GGUF adapter files", "a directory with both PEFT and GGUF adapters was accepted");
+  {
+    auto badKeys = validKeys;
+    badKeys[0] = test_gguf::stringKey("general.architecture", "qwen35");
+    rejects([&] { static_cast<void>(inspectGguf(qwen4, badKeys, validTensors)); },
+            "does not match target architecture", "a GGUF LoRA of another architecture was accepted");
+  }
+  {
+    auto badKeys = validKeys;
+    badKeys[1] = test_gguf::stringKey("general.type", "model");
+    rejects([&] { static_cast<void>(inspectGguf(qwen4, badKeys, validTensors)); }, "general.type is not adapter",
+            "a GGUF with general.type != adapter was accepted");
+  }
+  {
+    auto badKeys = validKeys;
+    badKeys[2] = test_gguf::stringKey("adapter.type", "dora");
+    rejects([&] { static_cast<void>(inspectGguf(qwen4, badKeys, validTensors)); }, "adapter.type is not lora",
+            "a GGUF with adapter.type != lora was accepted");
+  }
+  {
+    auto badKeys = validKeys;
+    badKeys[3] = test_gguf::float32Key("adapter.lora.alpha", 0.0f);
+    rejects([&] { static_cast<void>(inspectGguf(qwen4, badKeys, validTensors)); },
+            "adapter.lora.alpha is missing or not positive", "a GGUF LoRA with non-positive alpha was accepted");
+  }
+  rejects([&] {
+            static_cast<void>(
+                inspectGguf(qwen4, validKeys, {f16Tensor("blk.0.ssm_out.weight.lora_a", 64, 257)}));
+          },
+          "tensor rank is not in", "a GGUF LoRA tensor above kMaximumRank was accepted");
+  rejects([&] { static_cast<void>(inspectGguf(qwen4, validKeys, {f16Tensor("blk.0.ssm_out.weight.lora_b", 16, 64)})); },
+          "holds no lora_a tensors", "a GGUF LoRA without lora_a tensors was accepted");
 }
 
 int main(int argc, char **argv) {

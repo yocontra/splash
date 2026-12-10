@@ -288,6 +288,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.gdnHidden = t(TargetTensor::GdnHidden);
   buffers.gdnOutput = t(TargetTensor::GdnOutput);
   buffers.denseIntermediate = t(TargetTensor::Intermediate);
+  buffers.sharedExpertOutput = t(TargetTensor::SharedOutput);
   buffers.fullPacked = t(TargetTensor::FullPacked);
   buffers.fullQueries = t(TargetTensor::FullQueries);
   buffers.attentionPartials = t(TargetTensor::AttentionPartials);

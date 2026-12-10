@@ -259,6 +259,7 @@ enum class TargetTensor : uint32_t {
   GdnHidden,
   GdnOutput,
   Intermediate,
+  SharedOutput,
   FullPacked,
   FullQueries,
   AttentionPartials,
@@ -356,6 +357,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionHidden:
     return TargetPhase::Attention;
   case TargetTensor::Intermediate:
+  case TargetTensor::SharedOutput:
     return TargetPhase::DenseFfn;
   // Carried above, or a MoE scratch field of the expert passes below.
   case TargetTensor::Hidden0:

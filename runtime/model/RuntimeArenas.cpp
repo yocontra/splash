@@ -28,7 +28,9 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
-  put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
+  put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.denseFfnWidth()));
+  if (target.sharedExpertLora && target.sharedExpertGate)
+    put(TargetTensor::SharedOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
   put(TargetTensor::FullQueries,
       bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
@@ -120,7 +122,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
                          geometry.target.capturedHiddenSize()));
   put(PrefillTensor::GateIntermediate,
       bytesFor<uint16_t>(uint64_t{rows} *
-                         geometry.target.intermediateSize));
+                         geometry.target.denseFfnWidth()));
   // Three rotary axes per row (Qwen3.5 M-RoPE); text rows repeat one value.
   put(PrefillTensor::TargetPositions,
       bytesFor<uint32_t>(uint64_t{rows} * 3));
