@@ -2222,8 +2222,8 @@ apart from its rows' and Metal does not count it against its first Neural
 Engine wait ([Vision](models.md#vision)).
 
 A step about as short as the GPU's wake-up can keep the GPU awake: one GPU
-thread spins through it, from the end of the work before it until the CPU
-ends it, so the work after it starts at once and at full clocks. The spin
+thread spins after the preceding work and any dispatches beside the step
+finish, until the CPU ends the step. The next work starts at full clocks. The spin
 sees the CPU end it only through a memory scope Metal's public headers leave
 out (`runtime/metal/kernels/host_step.metal`), so it builds apart from the
 metallib, into `build/host-step.metallib`, and a Metal compiler that refuses

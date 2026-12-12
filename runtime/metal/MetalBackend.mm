@@ -910,6 +910,9 @@ private:
 struct HostStepSpin {
     __strong id<MTLComputePipelineState> pipeline = nil;
     __strong id<MTLBuffer> releases = nil;
+    // Signalled once a host step's beside dispatches finish; the awake spin
+    // waits for it so a spin and a long LoRA beside dispatch cannot race.
+    __strong id<MTLFence> besideDone = nil;
     // The release value of the last spin encoded.
     uint32_t sequence = 0;
 };
@@ -1774,11 +1777,15 @@ struct MetalBackend::Impl {
     // nothing: the work after the step starts in a buffer of its own, and only
     // a buffer's start makes what the CPU wrote visible (a wait inside a buffer
     // that the GPU reaches after the signal leaves stale lines); a runner done
-    // before the spin is committed still ends it. The spin starts at the
-    // step's signal: one that ran ahead of the work before its step, while
+    // before the spin is committed still ends it. The spin waits for the
+    // step's signal. One that ran ahead of the work before its step, while
     // that work waited for earlier beside dispatches, held it up to its bound
-    // (100 ms). An awake step spins only once the spin was seen to end at its
-    // release (checkHostStepSpin).
+    // (100 ms). The step's own beside dispatches already keep the GPU awake.
+    // Fence the spin behind them. On M2 Max a concurrent spin can stall a
+    // 1024-thread LoRA projection until Metal aborts both buffers with
+    // Impacting Interactivity. The CPU still runs alongside the dispatches.
+    // An awake step spins only once the spin was seen to end at its release
+    // (checkHostStepSpin).
     template <class Fail>
     id<MTLCommandBuffer> encodeHostStep(id<MTLCommandBuffer> command, std::vector<id<MTLCommandBuffer>> &leading,
                                         std::shared_ptr<HostSteps> &steps, uint64_t sequence, const EventStep &step,
@@ -1803,7 +1810,7 @@ struct MetalBackend::Impl {
             made.awake = [queue commandBuffer];
             if (!made.awake) failEncoding("unable to create Metal command buffer");
             [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
-            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding);
+            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding, step.beside != 0);
         }
         made.next = [queue commandBuffer];
         if (!made.next) failEncoding("unable to create Metal command buffer");
@@ -1837,9 +1844,11 @@ struct MetalBackend::Impl {
     // release counter reaches the spin's next release value, at most `loads`
     // loads, and returns that value.
     template <class Fail>
-    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads, Fail &&fail) {
+    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads, Fail &&fail,
+                               bool waitForBeside = false) {
         id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
         if (!encoder) fail("unable to create Metal compute encoder");
+        if (waitForBeside) [encoder waitForFence:spin.besideDone];
         const uint32_t release[2] = {++spin.sequence, loads};
         [encoder setComputePipelineState:spin.pipeline];
         [encoder setBuffer:spin.releases offset:0 atIndex:0];
@@ -1939,6 +1948,8 @@ struct MetalBackend::Impl {
         if (!hostStepWait) hostStepWait = newPipeline(loadLibrary(device, hostStepLibraryPath), "host_step_wait");
         HostStepSpin spin;
         spin.pipeline = hostStepWait;
+        spin.besideDone = [device newFence];
+        if (!spin.besideDone) throw MetalBackendError("unable to create Metal host step fence");
         spin.releases = newBuffer(kHostStepSeenOffset + 2 * sizeof(uint32_t), BufferStorage::Shared,
                                   @"host-step releases");
         std::memset(spin.releases.contents, 0, spin.releases.length);
@@ -2044,6 +2055,7 @@ struct MetalBackend::Impl {
                     const auto encodeSteps = [&](size_t encoded) {
                         if (joinAt && joinAt == encoded) {
                             if (encoder) {
+                                if (join.awake && hostStepSpin) [encoder updateFence:hostStepSpin->besideDone];
                                 [encoder endEncoding];
                                 encoder = nil;
                             }

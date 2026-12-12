@@ -33,9 +33,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <iostream>
 #include <random>
 #include <string>
@@ -449,8 +451,15 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step) {
     const Guarded gateScratch(backend, wide, 0xFF), intermediateRows(backend, wide, 0xFF), output(backend, narrow, 0xFF);
     const PrefillFfnBuffers buffers{normalized.view, gateScratch.view, intermediateRows.view, scratch.bindings()};
     CommandGraph graph;
+    // A streamed load beside the first layer's LoRA used to race the awake
+    // spin and abort both buffers with Impacting Interactivity on M2 Max; the
+    // spin now waits for the beside dispatches' fence.
+    if (step == StepKind::Decode)
+      graph.hostBeside([] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); },
+                       metal::HostStepGpu::Awake, {});
     linear.addSwiGlu(graph, {&gate, &up, &down}, buffers, residualRows.view, output.view, rows);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    graph.joinHost();
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
     if (!scratch.intact() || !gateScratch.intact() || !intermediateRows.intact() || !output.intact())
       fail(label + ": a write past a buffer");
     const std::vector<uint16_t> h = intermediateRows.halves(), y = output.halves();

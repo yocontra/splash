@@ -221,8 +221,9 @@ enum class HostStepGpu : uint8_t {
 // and the buffer may raise it late or never; every later step's GPU signal
 // follows the runner's. The work reads what the GPU wrote before it and
 // writes Shared buffers the GPU reads after it. With HostStepGpu::Awake, one
-// GPU thread spins from the end of the work before the step until the step
-// returned, so the GPU stays awake and starts the work after it at once and
+// GPU thread spins once the preceding work and any dispatches beside the step
+// finish, until the step returns. The GPU stays awake and starts later work
+// at full clocks:
 // at full clocks: for steps about as short as the GPU's wake-up (a streamed
 // decode load), not for long ones, where the spin saves little. The spin,
 // host_step_wait of host-step.metallib beside the backend's metallib, sees the
