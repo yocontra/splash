@@ -74,7 +74,14 @@ struct DeviceCapabilities {
         };
         // Sorted by family and count, a family's rates never falling: the lookup takes the family's last count at
         // or below a GPU's as the one listed nearest below it, and its first count past it as the nearest above.
-        constexpr Class kClasses[] = {{GpuClass::Apple9, 10, 109'553'136'383},  {GpuClass::Apple10, 16, 290'677'085'356},
+        constexpr Class kClasses[] = {{GpuClass::Apple8, 10, 100'000'000'000},
+                                      {GpuClass::Apple8, 16, 200'000'000'000},
+                                      {GpuClass::Apple8, 19, 200'000'000'000},
+                                      {GpuClass::Apple8, 30, 400'000'000'000},
+                                      {GpuClass::Apple8, 38, 400'000'000'000},
+                                      {GpuClass::Apple8, 60, 800'000'000'000},
+                                      {GpuClass::Apple8, 76, 800'000'000'000},
+                                      {GpuClass::Apple9, 10, 109'553'136'383},  {GpuClass::Apple10, 16, 290'677'085'356},
                                       {GpuClass::Apple10, 20, 290'677'085'356}, {GpuClass::Apple10, 32, 450'935'564'252},
                                       {GpuClass::Apple11, 12, 161'859'877'733}};
         static_assert(

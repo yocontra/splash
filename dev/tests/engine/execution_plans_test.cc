@@ -500,11 +500,16 @@ void unknownCoreCount() {
 // rate, in two, where without a rate it ran unsplit.
 void memoryRates() {
   constexpr uint64_t m4 = 109'553'136'383, m6 = 161'859'877'733, pro = 290'677'085'356, m5Max = 450'935'564'252;
-  for (const auto &[gpu, cores, rate] : {std::tuple{GpuClass::Apple9, 10U, m4}, {GpuClass::Apple10, 16U, pro},
+  constexpr uint64_t m2 = 100'000'000'000, m2Pro = 200'000'000'000, m2Max = 400'000'000'000,
+                     m2Ultra = 800'000'000'000;
+  for (const auto &[gpu, cores, rate] :
+       {std::tuple{GpuClass::Apple8, 10U, m2}, {GpuClass::Apple8, 16U, m2Pro}, {GpuClass::Apple8, 19U, m2Pro},
+        {GpuClass::Apple8, 30U, m2Max}, {GpuClass::Apple8, 38U, m2Max}, {GpuClass::Apple8, 60U, m2Ultra},
+        {GpuClass::Apple8, 76U, m2Ultra}, {GpuClass::Apple9, 10U, m4}, {GpuClass::Apple10, 16U, pro},
                                         {GpuClass::Apple10, 20U, pro}, {GpuClass::Apple10, 32U, m5Max},
                                         {GpuClass::Apple11, 12U, m6}})
     require(DeviceCapabilities::classMemoryBytesPerSecond(gpu, cores) == rate, "a listed GPU's memory rate moved");
-  for (const GpuClass gpu : {GpuClass::Apple9, GpuClass::Apple10, GpuClass::Apple11}) {
+  for (const GpuClass gpu : {GpuClass::Apple8, GpuClass::Apple9, GpuClass::Apple10, GpuClass::Apple11}) {
     require(DeviceCapabilities::classMemoryBytesPerSecond(gpu, 0) == 0, "a device of no core count has a rate");
     uint64_t previous = 0;
     for (uint32_t cores = 1; cores <= 256; ++cores) {
